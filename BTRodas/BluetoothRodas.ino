@@ -1,30 +1,36 @@
+/*
+ * Controle das rodas por Bluetooth (BLE) – ESP32-C3 Super Mini + ponte H (L298N / similar)
+ *
+ * O ESP32-C3 só tem Bluetooth Low Energy (BLE). Não existe Bluetooth "clássico"
+ * nele, por isso a biblioteca BluetoothSerial NÃO funciona neste chip.
+ *
+ * ===================== APP DA EMPILHADEIRA (joystick analógico) =====================
+ * O app (tela "Joystick") conecta sozinho em "EMPILHADEIRA-BLE" e envia, a cada 100 ms:
+ *     "x,y,elevacao"     ex.: "35,-80,0"
+ *   x        = -100 (esquerda) .. 100 (direita)
+ *   y        = -100 (trás)     .. 100 (frente)
+ *   elevacao =    0 (embaixo)  .. 100 (em cima)  -> reservado para o motor do garfo
+ * Se ficar FAILSAFE_JOYSTICK_MS sem receber pacote do joystick, os motores param.
+ *
+ * ===================== BLUEFRUIT CONNECT (teste) =====================
+ * Continua funcionando com o app "Bluefruit Connect" (Adafruit):
+ *   Controller -> Control Pad
+ *   Setas = anda enquanto segura | 1 = teste automático | 2/3 = vel +/- | 4 = parar
+ * Comandos de texto (aba "UART"):
+ *   F = frente, T = trás, E = esquerda, D = direita, S = parar
+ *   A = teste automático, 0..9 = velocidade (0 = 0%, 9 = 100%)
+ *
+ * Placa na IDE Arduino: "ESP32C3 Dev Module" (ou "Nologo ESP32C3 Super Mini")
+ * Ative: Tools -> USB CDC On Boot -> Enabled  (para ver o Serial Monitor)
+ * Funciona com o core ESP32 2.x e 3.x.
+ */
 
-#include <Arduino.h>
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
+#include <BLE2902.h>
 
-// ============================================
-// 1. CONFIGURACOES BLUETOOTH
-// ============================================
-
-#define BLE_NAME "EMPILHADEIRA_ESP32"
-
-#define SERVICE_UUID \
-  "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
-
-#define CHARACTERISTIC_UUID \
-  "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
-
-BLEServer* bleServer = nullptr;
-
-volatile bool bluetoothConectado = false;
-volatile bool reiniciarBluetooth = false;
-
-// ============================================
-// 2. PINOS L298N
-// ============================================
-
+// ===================== PINOS =====================
 // Motor esquerdo
 #define ENA 5
 #define IN1 6
@@ -35,375 +41,339 @@ volatile bool reiniciarBluetooth = false;
 #define IN3 8
 #define IN4 9
 
-// ============================================
-// 3. CONFIGURACOES DOS MOTORES
-// ============================================
+// Se uma roda girar ao contrário, troque para true (ou inverta os fios do motor)
+const bool INVERTE_ESQ = false;
+const bool INVERTE_DIR = false;
 
-// PWM: 0 a 255
-const int PWM_MAX = 160;
+// ===================== PWM =====================
+const int PWM_FREQ = 1000;   // Hz
+const int PWM_RES  = 8;      // 0..255
+#if ESP_ARDUINO_VERSION_MAJOR < 3
+const int CANAL_A = 0;
+const int CANAL_B = 1;
+#endif
 
-// Frequencia PWM
-const int PWM_FREQ = 1000;
+int velocidade = 180;          // 0..255 (velocidade máxima / inicial)
+const int VEL_CURVA = 70;      // % da velocidade usada nas curvas
 
-// Resolucao PWM (8 bits)
-const int PWM_RESOLUTION = 8;
+// ===================== JOYSTICK ANALÓGICO =====================
+const int ZONA_MORTA   = 8;    // % do joystick ignorado perto do centro
+const int PWM_MINIMO   = 70;   // PWM mínimo para o motor vencer o atrito (0 = desliga)
+const unsigned long FAILSAFE_JOYSTICK_MS = 500; // para se o app parar de mandar pacotes
 
-// Zona morta do joystick (%)
-const int DEAD_ZONE = 8;
+bool          modoJoystick   = false;  // true enquanto o app estiver mandando "x,y,e"
+unsigned long ultimoJoystickMs = 0;
+int           elevacaoAlvo   = 0;      // 0..100 (para o futuro motor do garfo)
 
-// Inverte a direcao caso necessario
-const bool INVERTER_ESQUERDO = false;
-const bool INVERTER_DIREITO = false;
+// ===================== BLE (Nordic UART Service) =====================
+#define NOME_BLE      "EMPILHADEIRA-BLE"
+#define SERVICE_UUID  "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+#define RX_UUID       "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"  // celular -> ESP
+#define TX_UUID       "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"  // ESP -> celular
 
-// Ultimas velocidades aplicadas
-int velocidadeAnteriorEsq = 0;
-int velocidadeAnteriorDir = 0;
+BLEServer*         servidor = nullptr;
+BLECharacteristic* txChar   = nullptr;
+volatile bool conectado      = false;
+bool          estavaConectado = false;
 
-// ============================================
-// 4. VARIAVEIS DO JOYSTICK
-// ============================================
+// Comando recebido (o callback do BLE roda em outra tarefa; o loop processa)
+portMUX_TYPE  travaComando = portMUX_INITIALIZER_UNLOCKED;
+volatile bool temComando   = false;
+char          comandoBuf[64];
 
-// Valores entre -100 e 100
-volatile int joystickX = 0;
-volatile int joystickY = 0;
+volatile bool pedirTeste = false;
+unsigned long ultimoComandoMs = 0;
+const unsigned long FAILSAFE_MS = 0; // 0 = desligado (vale para os comandos do Bluefruit)
 
-// Tempo do ultimo comando valido
-volatile unsigned long ultimoComando = 0;
+// ===================== MOTORES =====================
+void escreverPWM(int pino, int duty) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(pino, duty);
+#else
+  ledcWrite(pino == ENA ? CANAL_A : CANAL_B, duty);
+#endif
+}
 
-// Parada automatica apos 450 ms
-const unsigned long TIMEOUT_COMANDO = 450;
+// vel: -255 (trás) .. 0 (parado) .. 255 (frente)
+void motorEsquerdo(int vel) {
+  if (INVERTE_ESQ) vel = -vel;
+  vel = constrain(vel, -255, 255);
+  if (vel > 0)      { digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);  }
+  else if (vel < 0) { digitalWrite(IN1, LOW);  digitalWrite(IN2, HIGH); }
+  else              { digitalWrite(IN1, LOW);  digitalWrite(IN2, LOW);  }
+  escreverPWM(ENA, abs(vel));
+}
 
-// ============================================
-// 5. CONTROLE DOS MOTORES
-// ============================================
+void motorDireito(int vel) {
+  if (INVERTE_DIR) vel = -vel;
+  vel = constrain(vel, -255, 255);
+  if (vel > 0)      { digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);  }
+  else if (vel < 0) { digitalWrite(IN3, LOW);  digitalWrite(IN4, HIGH); }
+  else              { digitalWrite(IN3, LOW);  digitalWrite(IN4, LOW);  }
+  escreverPWM(ENB, abs(vel));
+}
 
-// velocidade: -100 a 100
-void controlarMotor(
-  int enable,
-  int inA,
-  int inB,
-  int velocidade
-) {
-  velocidade = constrain(velocidade, -100, 100);
+void mover(int esq, int dir) { motorEsquerdo(esq); motorDireito(dir); }
+void parar()       { mover(0, 0); }
+void frente()      { mover( velocidade,  velocidade); }
+void tras()        { mover(-velocidade, -velocidade); }
+void esquerda()    { int v = velocidade * VEL_CURVA / 100; mover(-v,  v); } // gira no próprio eixo
+void direita()     { int v = velocidade * VEL_CURVA / 100; mover( v, -v); }
 
-  // Desativa o PWM antes de alterar a direcao
-  ledcWrite(enable, 0);
-
-  if (velocidade > 0) {
-    // Frente
-    digitalWrite(inA, HIGH);
-    digitalWrite(inB, LOW);
-
-  } else if (velocidade < 0) {
-    // Re
-    digitalWrite(inA, LOW);
-    digitalWrite(inB, HIGH);
-
-  } else {
-    // Parado
-    digitalWrite(inA, LOW);
-    digitalWrite(inB, LOW);
+// ===================== ENVIO PARA O CELULAR =====================
+void enviar(const String& msg) {
+  Serial.println(msg);
+  if (conectado && txChar) {
+    txChar->setValue((uint8_t*)msg.c_str(), msg.length());
+    txChar->notify();
   }
-
-  int pwm = map(
-    abs(velocidade),
-    0, 100,
-    0, PWM_MAX
-  );
-
-  ledcWrite(enable, pwm);
 }
 
-// ============================================
-// 6. PARAR MOTORES
-// ============================================
-
-void pararMotores() {
-  // Desabilita os motores
-  ledcWrite(ENA, 0);
-  ledcWrite(ENB, 0);
-
-  // Coloca as entradas em nivel baixo
-  digitalWrite(IN1, LOW);
-  digitalWrite(IN2, LOW);
-  digitalWrite(IN3, LOW);
-  digitalWrite(IN4, LOW);
-
-  velocidadeAnteriorEsq = 0;
-  velocidadeAnteriorDir = 0;
+// ===================== JOYSTICK -> RODAS (tração diferencial) =====================
+// Converte -100..100 em PWM, respeitando o PWM mínimo e a velocidade máxima
+int paraPWM(int pct) {
+  if (pct == 0) return 0;
+  int pwm = map(abs(pct), 1, 100, min(PWM_MINIMO, velocidade), velocidade);
+  return pct > 0 ? pwm : -pwm;
 }
 
-// ============================================
-// 7. CONTROLE PELO JOYSTICK
-// ============================================
-
-void controlarJoystick(int x, int y) {
+// x: -100..100 (direita +), y: -100..100 (frente +)
+void moverJoystick(int x, int y) {
   x = constrain(x, -100, 100);
   y = constrain(y, -100, 100);
 
-  // Zona morta para evitar movimentos
-  // involuntarios proximo do centro
-  if (abs(x) <= DEAD_ZONE) x = 0;
-  if (abs(y) <= DEAD_ZONE) y = 0;
+  if (abs(x) < ZONA_MORTA) x = 0;
+  if (abs(y) < ZONA_MORTA) y = 0;
 
-  // Mistura diferencial:
-  // Y controla frente/re
-  // X controla direcao
-  int velocidadeEsq = y + x;
-  int velocidadeDir = y - x;
+  // Curva mais suave (mesma ideia do VEL_CURVA das setas)
+  x = x * VEL_CURVA / 100;
 
-  // Normaliza para preservar a proporcao
-  // entre os dois motores
-  int maior = max(
-    100,
-    max(abs(velocidadeEsq), abs(velocidadeDir))
-  );
+  // Mistura: frente/trás somado ao giro
+  int esq = y + x;
+  int dir = y - x;
 
-  velocidadeEsq = velocidadeEsq * 100 / maior;
-  velocidadeDir = velocidadeDir * 100 / maior;
-
-  // Inversao opcional dos motores
-  if (INVERTER_ESQUERDO) {
-    velocidadeEsq = -velocidadeEsq;
+  // Mantém a proporção entre as rodas se passar de 100%
+  int maior = max(abs(esq), abs(dir));
+  if (maior > 100) {
+    esq = esq * 100 / maior;
+    dir = dir * 100 / maior;
   }
 
-  if (INVERTER_DIREITO) {
-    velocidadeDir = -velocidadeDir;
+  mover(paraPWM(esq), paraPWM(dir));
+}
+
+// Pacote "x,y,elevacao". Retorna false se o texto não estiver nesse formato.
+bool tratarJoystick(const String& cmd) {
+  int x, y, e = 0;
+  int lidos = sscanf(cmd.c_str(), " %d , %d , %d", &x, &y, &e);
+  if (lidos < 2) return false;
+
+  pedirTeste = false;
+  modoJoystick = true;
+  ultimoJoystickMs = millis();
+  elevacaoAlvo = constrain(e, 0, 100);
+
+  moverJoystick(x, y);
+  return true;
+}
+
+// ===================== TESTE AUTOMÁTICO =====================
+// Espera "ms" milissegundos, mas aborta se chegar comando de parar/desconectar
+bool esperar(unsigned long ms) {
+  unsigned long t0 = millis();
+  while (millis() - t0 < ms) {
+    if (!conectado || !pedirTeste) { parar(); return false; }
+    delay(10);
   }
+  return true;
+}
 
-  // Atualiza apenas quando a velocidade muda
-  if (velocidadeEsq != velocidadeAnteriorEsq) {
-    controlarMotor(
-      ENA, IN1, IN2,
-      velocidadeEsq
-    );
-
-    velocidadeAnteriorEsq = velocidadeEsq;
+void testeRodas() {
+  enviar("TESTE: inicio");
+  struct Passo { const char* nome; int esq; int dir; };
+  int v = velocidade;
+  Passo passos[] = {
+    {"Esquerda FRENTE", v, 0}, {"Esquerda TRAS", -v, 0},
+    {"Direita FRENTE",  0, v}, {"Direita TRAS",  0, -v},
+    {"Ambas FRENTE",    v, v}, {"Ambas TRAS",   -v, -v},
+    {"Gira ESQUERDA",  -v, v}, {"Gira DIREITA",  v, -v},
+  };
+  for (auto& p : passos) {
+    enviar(String("TESTE: ") + p.nome);
+    mover(p.esq, p.dir);
+    if (!esperar(1500)) { enviar("TESTE: interrompido"); return; }
+    parar();
+    if (!esperar(500))  { enviar("TESTE: interrompido"); return; }
   }
+  // Rampa de velocidade nas duas rodas
+  enviar("TESTE: rampa de velocidade");
+  for (int d = 0; d <= 255; d += 5) {
+    mover(d, d);
+    if (!esperar(40)) { enviar("TESTE: interrompido"); return; }
+  }
+  parar();
+  pedirTeste = false;
+  enviar("TESTE: fim");
+}
 
-  if (velocidadeDir != velocidadeAnteriorDir) {
-    controlarMotor(
-      ENB, IN3, IN4,
-      velocidadeDir
-    );
+// ===================== INTERPRETAÇÃO DE COMANDOS =====================
+void ajustarVelocidade(int delta) {
+  velocidade = constrain(velocidade + delta, 60, 255);
+  enviar("Velocidade: " + String(velocidade * 100 / 255) + "%");
+}
 
-    velocidadeAnteriorDir = velocidadeDir;
+// Pacote do Control Pad do Bluefruit Connect: "!B" + botão('1'..'8') + estado('1'/'0') + checksum
+void tratarBotao(char botao, bool pressionado) {
+  modoJoystick = false;
+  if (!pressionado) {                 // soltou seta -> para
+    if (botao >= '5' && botao <= '8') parar();
+    return;
+  }
+  switch (botao) {
+    case '5': pedirTeste = false; frente();   break; // seta cima
+    case '6': pedirTeste = false; tras();     break; // seta baixo
+    case '7': pedirTeste = false; esquerda(); break; // seta esquerda
+    case '8': pedirTeste = false; direita();  break; // seta direita
+    case '1': pedirTeste = true;              break; // teste automático
+    case '2': ajustarVelocidade(+25);         break;
+    case '3': ajustarVelocidade(-25);         break;
+    case '4': pedirTeste = false; parar(); enviar("PARADO"); break;
   }
 }
 
-// ============================================
-// 8. EVENTOS DA CONEXAO BLE
-// ============================================
-
-class BluetoothCallbacks : public BLEServerCallbacks {
-
-  void onConnect(BLEServer* server) override {
-    joystickX = 0;
-    joystickY = 0;
-    ultimoComando = 0;
-
-    bluetoothConectado = true;
-    reiniciarBluetooth = false;
-
-    Serial.println("[BLE] Celular conectado!");
-  }
-
-  void onDisconnect(BLEServer* server) override {
-    bluetoothConectado = false;
-
-    joystickX = 0;
-    joystickY = 0;
-    ultimoComando = 0;
-
-    reiniciarBluetooth = true;
-
-    Serial.println("[BLE] Celular desconectado!");
-  }
-};
-
-// ============================================
-// 9. RECEBER COMANDOS DO APP
-// ============================================
-
-class ComandoCallbacks : public BLECharacteristicCallbacks {
-
-  void onWrite(BLECharacteristic* characteristic) override {
-
-    if (!bluetoothConectado) return;
-
-    String comando = characteristic->getValue();
-
-    int x = 0;
-    int y = 0;
-    char caractereExtra;
-
-    // Formato esperado: "X,Y"
-    // Exemplo: "20,80"
-    int resultado = sscanf(
-      comando.c_str(),
-      " %d , %d %c",
-      &x,
-      &y,
-      &caractereExtra
-    );
-
-    // Rejeita formatos incorretos e
-    // valores fora do intervalo
-    if (resultado != 2 ||
-        x < -100 || x > 100 ||
-        y < -100 || y > 100) {
-      Serial.println("[BLE] Comando invalido");
-      return;
+void tratarTexto(String cmd) {
+  modoJoystick = false;
+  cmd.trim();
+  cmd.toUpperCase();
+  for (unsigned int i = 0; i < cmd.length(); i++) {
+    char c = cmd[i];
+    switch (c) {
+      case 'F': pedirTeste = false; frente();   enviar("Frente");   break;
+      case 'T':
+      case 'B': pedirTeste = false; tras();     enviar("Tras");     break;
+      case 'E':
+      case 'L': pedirTeste = false; esquerda(); enviar("Esquerda"); break;
+      case 'D':
+      case 'R': pedirTeste = false; direita();  enviar("Direita");  break;
+      case 'S': pedirTeste = false; parar();    enviar("Parado");   break;
+      case 'A': pedirTeste = true; break;
+      default:
+        if (c >= '0' && c <= '9') {
+          velocidade = map(c - '0', 0, 9, 0, 255);
+          enviar("Velocidade: " + String((c - '0') * 100 / 9) + "%");
+        }
     }
+  }
+}
 
-    joystickX = x;
-    joystickY = y;
-    ultimoComando = millis();
+void processarComando(const String& cmd) {
+  ultimoComandoMs = millis();
+  int pos = cmd.indexOf("!B");
+  if (pos >= 0 && cmd.length() >= (unsigned)pos + 4) {
+    tratarBotao(cmd[pos + 2], cmd[pos + 3] == '1');
+  } else if (cmd.indexOf(',') >= 0 && tratarJoystick(cmd)) {
+    // pacote do joystick do app já tratado
+  } else {
+    tratarTexto(cmd);
+  }
+}
 
-    Serial.printf(
-      "[JOYSTICK] X: %d | Y: %d\n",
-      x, y
-    );
+// ===================== CALLBACKS BLE =====================
+class ServidorCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer*) override    { conectado = true; }
+  void onDisconnect(BLEServer*) override { conectado = false; pedirTeste = false; }
+};
+
+class RxCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* c) override {
+    String v = String(c->getValue().c_str());   // compatível com core 2.x e 3.x
+    if (v.length() == 0) return;
+    portENTER_CRITICAL(&travaComando);
+    strlcpy(comandoBuf, v.c_str(), sizeof(comandoBuf));
+    temComando = true;
+    portEXIT_CRITICAL(&travaComando);
   }
 };
 
-// ============================================
-// 10. CONFIGURAR BLUETOOTH
-// ============================================
-
-void iniciarBluetooth() {
-  BLEDevice::init(BLE_NAME);
-
-  bleServer = BLEDevice::createServer();
-
-  bleServer->setCallbacks(
-    new BluetoothCallbacks()
-  );
-
-  BLEService* service = bleServer->createService(
-    SERVICE_UUID
-  );
-
-  BLECharacteristic* characteristic =
-    service->createCharacteristic(
-      CHARACTERISTIC_UUID,
-      BLECharacteristic::PROPERTY_WRITE |
-      BLECharacteristic::PROPERTY_WRITE_NR
-    );
-
-  characteristic->setCallbacks(
-    new ComandoCallbacks()
-  );
-
-  service->start();
-
-  BLEAdvertising* advertising =
-    BLEDevice::getAdvertising();
-
-  advertising->addServiceUUID(SERVICE_UUID);
-  advertising->setScanResponse(true);
-  advertising->start();
-
-  Serial.println("[BLE] Bluetooth iniciado!");
-  Serial.println("[BLE] Nome: " BLE_NAME);
-}
-
-// ============================================
-// 11. SETUP
-// ============================================
-
+// ===================== SETUP / LOOP =====================
 void setup() {
   Serial.begin(115200);
 
-  // Configura direcao dos motores
-  pinMode(IN1, OUTPUT);
-  pinMode(IN2, OUTPUT);
-  pinMode(IN3, OUTPUT);
-  pinMode(IN4, OUTPUT);
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
 
-  // Mantem os motores desabilitados
-  // durante a inicializacao
-  pinMode(ENA, OUTPUT);
-  pinMode(ENB, OUTPUT);
-  digitalWrite(ENA, LOW);
-  digitalWrite(ENB, LOW);
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(ENA, PWM_FREQ, PWM_RES);
+  ledcAttach(ENB, PWM_FREQ, PWM_RES);
+#else
+  ledcSetup(CANAL_A, PWM_FREQ, PWM_RES); ledcAttachPin(ENA, CANAL_A);
+  ledcSetup(CANAL_B, PWM_FREQ, PWM_RES); ledcAttachPin(ENB, CANAL_B);
+#endif
+  parar();
 
-  digitalWrite(IN1, LOW);
-  digitalWrite(IN2, LOW);
-  digitalWrite(IN3, LOW);
-  digitalWrite(IN4, LOW);
+  BLEDevice::init(NOME_BLE);
+  servidor = BLEDevice::createServer();
+  servidor->setCallbacks(new ServidorCallbacks());
 
-  // Configura PWM nos enables
-  bool pwmEsq = ledcAttach(
-    ENA,
-    PWM_FREQ,
-    PWM_RESOLUTION
-  );
+  BLEService* servico = servidor->createService(SERVICE_UUID);
 
-  bool pwmDir = ledcAttach(
-    ENB,
-    PWM_FREQ,
-    PWM_RESOLUTION
-  );
+  txChar = servico->createCharacteristic(TX_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+  txChar->addDescriptor(new BLE2902());
 
-  if (!pwmEsq || !pwmDir) {
-    Serial.println("[ERRO] Falha ao iniciar PWM");
+  BLECharacteristic* rxChar = servico->createCharacteristic(
+      RX_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
+  rxChar->setCallbacks(new RxCallbacks());
 
-    while (true) {
-      delay(1000);
-    }
-  }
+  servico->start();
 
-  pararMotores();
+  BLEAdvertising* adv = BLEDevice::getAdvertising();
+  adv->addServiceUUID(SERVICE_UUID);
+  adv->setScanResponse(true);
+  BLEDevice::startAdvertising();
 
-  Serial.println("==========================");
-  Serial.println(" EMPILHADEIRA ESP32-C3");
-  Serial.println("==========================");
-
-  iniciarBluetooth();
-
-  Serial.println("[SISTEMA] Aguardando conexao...");
+  Serial.println("Pronto! Abra o Joystick no app (ou procure \"" NOME_BLE "\" no Bluefruit Connect).");
 }
 
-// ============================================
-// 12. LOOP PRINCIPAL
-// ============================================
-
 void loop() {
-
-  // Reinicia anuncio apos desconexao
-  if (reiniciarBluetooth && !bluetoothConectado) {
-    reiniciarBluetooth = false;
-
-    delay(100);
-    bleServer->startAdvertising();
-
-    Serial.println("[BLE] Aguardando reconexao...");
+  // Conectou
+  if (conectado && !estavaConectado) {
+    estavaConectado = true;
+    delay(300);
+    enviar("Conectado! Joystick do app ou Bluefruit: setas | 1 = teste | 2/3 = vel | 4 = parar");
   }
 
-  // Sem Bluetooth: motores parados
-  if (!bluetoothConectado) {
-    pararMotores();
-    delay(10);
-    return;
+  // Desconectou: para tudo e volta a anunciar
+  if (!conectado && estavaConectado) {
+    estavaConectado = false;
+    modoJoystick = false;
+    parar();
+    Serial.println("Desconectado - motores parados");
+    delay(300);
+    BLEDevice::startAdvertising();
   }
 
-  unsigned long agora = millis();
-
-  // Sem comandos recentes: parada automatica
-  if (ultimoComando == 0 ||
-      agora - ultimoComando > TIMEOUT_COMANDO) {
-
-    pararMotores();
-
-  } else {
-
-    // Executa o comando do joystick
-    controlarJoystick(
-      joystickX,
-      joystickY
-    );
+  // Comando recebido
+  if (temComando) {
+    char buf[sizeof(comandoBuf)];
+    portENTER_CRITICAL(&travaComando);
+    strlcpy(buf, comandoBuf, sizeof(buf));
+    temComando = false;
+    portEXIT_CRITICAL(&travaComando);
+    processarComando(String(buf));
   }
 
-  delay(10);
+  // Teste automático
+  if (pedirTeste) testeRodas();
+
+  // Failsafe do joystick: o app manda pacote a cada 100 ms; se parar de chegar, para
+  if (modoJoystick && millis() - ultimoJoystickMs > FAILSAFE_JOYSTICK_MS) {
+    modoJoystick = false;
+    parar();
+    Serial.println("Joystick sem sinal - motores parados");
+  }
+
+  // Failsafe opcional (comandos do Bluefruit)
+  if (FAILSAFE_MS > 0 && millis() - ultimoComandoMs > FAILSAFE_MS) parar();
+
+  delay(5);
 }
