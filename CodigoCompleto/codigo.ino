@@ -137,8 +137,8 @@ const int CANAL_A = 0;
 const int CANAL_B = 1;
 #endif
 
-int velocidade = 130;                // velocidade máxima no manual (0..255)
-const int VEL_CURVA  = 120;           // % da velocidade nas curvas
+int velocidade = 160;                // velocidade máxima no manual (0..255)
+const int VEL_CURVA  = 150;           // % da velocidade nas curvas
 const int ZONA_MORTA = 8;            // % do joystick ignorado perto do centro
 const int PWM_MINIMO = 70;           // PWM mínimo para o motor vencer o atrito
 const unsigned long FAILSAFE_JOYSTICK_MS = 500;
@@ -209,8 +209,8 @@ const float DIST_GARFO_NO_SENSOR_M = 0.10;   // leitura abaixo disso = garfo na 
 const unsigned long MARGEM_VIAGEM_MS = 1100;  // sobe mais depois de sair do feixe (aumente p/ subir mais)
 
 // Movimentos do garfo a partir do PONTO DE VIAGEM (por tempo — cronometre o seu):
-const unsigned long TEMPO_DESCER_VIAGEM_CHAO_MS = 1500; // descer do ponto de viagem até o chão (aumente p/ descer mais)
-const unsigned long EXTRA_DESCIDA_ENCAIXE_MS    = 1000;  // no PALETE (ponto A) desce mais esse tempo (aumente p/ descer mais)
+const unsigned long TEMPO_DESCER_VIAGEM_CHAO_MS = 1400; // descer do ponto de viagem até o chão (aumente p/ descer mais)
+const unsigned long EXTRA_DESCIDA_ENCAIXE_MS    = 1050;  // no PALETE (ponto A) desce mais esse tempo (aumente p/ descer mais)
 const unsigned long TEMPO_SUBIR_CHAO_VIAGEM_MS  = 900; // subir do chão até o ponto de viagem
 // (se a busca do ponto de viagem passar pelo chão, ela MEDE esse tempo sozinha e usa o medido)
 const unsigned long EXTRA_SUBIDA_COM_PALETE_MS  = 1100; // com peso o garfo sobe mais devagar (aumente p/ subir mais)
